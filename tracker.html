@@ -61,6 +61,8 @@
   <button data-go="balloon">Balloon Burst</button>
   <button data-go="simon">Simon Says</button>
   <button data-go="boxing">Boxing Dojo</button>
+  <button data-go="stomp">Beat Stomp</button>
+  <button data-go="rope">Tightrope</button>
   <button data-go="locker">Customize</button>
   <button data-go="shop">Coin shop</button>
   <button id="musicBtn">♪ Music</button>
@@ -90,11 +92,14 @@ const CFG = {
   modelFull: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
   maxSendHz: 45,            // send every tracked frame, up to this rate
   // Lane: sideways hip shift, in shoulder-widths from your calibrated centre
-  laneOn: 0.5, laneOff: 0.28,
+  laneOn: 0.42, laneOff: 0.24,
+  laneLead: 0.09,           // seconds of look-ahead: a fast sideways step switches lane before you finish it
   // Jump: shoulders AND hips rise (fraction of torso length), or a fast upward push
-  jumpOn: 0.10, jumpOff: 0.05, jumpVel: 0.9,
+  jumpOn: 0.09, jumpOff: 0.05, jumpVel: 0.75,
   // Duck: shoulders drop (fraction of torso length)
-  duckOn: 0.22, duckOff: 0.12,
+  duckOn: 0.18, duckOff: 0.10, duckVel: 0.8,
+  // Gestures (lane / jump / duck) read the body through a much faster filter than the drawn skeleton: near-zero lag
+  gestFilter: { minCutoff: 3.0, beta: 8.0, dCutoff: 1.5 },
   // Hand cursor box, in shoulder-widths around your shoulders (smaller = less arm travel)
   reachX: 4.4, reachTop: 2.1, reachH: 4.0,
   handReach: 0.6,           // cursor point: 0 = wrist, 1 = index knuckle
@@ -150,7 +155,8 @@ function makePlayer(){
     bodyF: Array.from({ length:33 }, () => [new OneEuro(CFG.bodyFilter), new OneEuro(CFG.bodyFilter)]),
     sm:null, base:null, calib:null,
     hands:[0, 1].map(() => ({ fx:new OneEuro(CFG.handFilter), fy:new OneEuro(CFG.handFilter), x:0.5, y:0.5, v:0, seen:-1e9 })),
-    g:{ lane:0, jump:false, duck:false, up:false }, jumpAt:0, jumpEnd:0,
+    g:{ lane:0, jump:false, duck:false, up:false }, jumpAt:0, jumpEnd:0, duckEnd:0,
+    gf:{ hx:new OneEuro(CFG.gestFilter), sx:new OneEuro(CFG.gestFilter), sy:new OneEuro(CFG.gestFilter), hy:new OneEuro(CFG.gestFilter) }, fast:null,
     present:false, presentSince:0, lostAt:0, warn:'',
     hp:[{ X:0, Y:0, t:-1e9 }, { X:0, Y:0, t:-1e9 }], prevKey:null, mv:0,
     size:null,        // how wide your shoulders look right now — keeps the on-screen figure the same size wherever you stand
@@ -402,6 +408,11 @@ function processPose(lm, dt, now, aspect){
 
   const body = measure(sm);
   body.shVy = (Q.bodyF[P.LSH][1].v + Q.bodyF[P.RSH][1].v) / 2;   // + = moving down
+  // fast, nearly lag-free torso centre for gestures (from the cleaned raw points)
+  { const rs = mid(raw[P.LSH], raw[P.RSH]), rh = mid(raw[P.LHIP], raw[P.RHIP]), F = Q.gf;
+    if (now - Q.lastGood > 400) for (const k in F) F[k].reset();
+    Q.fast = { hx:F.hx.filter(rh.X, dt), hy:F.hy.filter(rh.Y, dt), sx:F.sx.filter(rs.X, dt), sy:F.sy.filter(rs.Y, dt), hipV:rh.v };
+    Q.fast.vx = rh.v > 0.4 ? F.hx.v : F.sx.v; Q.fast.vy = F.sy.v; }
   if (body.sh.v < 0.5) { if (Q.lastRes && now - Q.lastGood < CFG.graceMs) return Q.lastRes; noPerson(now); return { sm, data:null }; }
   if (!Q.present) { Q.present = true; Q.presentSince = now; }
 
@@ -482,7 +493,15 @@ function exFeatures(sm, body, dt){
   const fwdL = ((shz - (z[15] || 0)) * asp) / T, fwdR = ((shz - (z[16] || 0)) * asp) / T;
   const legs = (sm[25].v + sm[26].v + sm[27].v + sm[28].v) / 4;
   const arms = (sm[13].v + sm[14].v + sm[15].v + sm[16].v) / 4;
-  return [r2(wl[0]), r2(wl[1]), r2(wr[0]), r2(wr[1]), r2(kuL), r2(kuR), r2(auL), r2(auR), r2(sepRatio), r2(lean), r2(hdx), r2(drop), r2(Q.mv), r2(legs), r2(arms), r2((q(13).X - sh.X) / T), r2((q(14).X - sh.X) / T), r2(B && B.shW ? body.shW / B.shW : 1), r2(extL), r2(extR), r2(fwdL), r2(fwdR)];
+  // v13 pose features: elbow height, how straight each arm is (1 = straight, 0.5 = right angle) and half the shoulder width
+  const elbowAng = (s, e, w) => { const ax = s.X - e.X, ay = s.Y - e.Y, bx = w.X - e.X, by = w.Y - e.Y, d = Math.hypot(ax, ay) * Math.hypot(bx, by); return d > 1e-6 ? Math.acos(clamp((ax * bx + ay * by) / d, -1, 1)) / Math.PI : 1; };
+  const angL = elbowAng(q(11), q(13), q(15)), angR = elbowAng(q(12), q(14), q(16));
+  // squat depth from how much the legs fold (hip-to-ankle height vs shoulder width), so stepping nearer/further doesn't fake a squat
+  const legNow = (Math.max(q(27).Y, q(28).Y) - hip.Y) / body.shW,   // the planted (lower) foot, so lifting a knee isn't a squat
+        legBase = legsOk && B.shW ? (B.ankL + B.ankR) / 2 * B.torso / B.shW : 0;
+  const squatK = legsOk && legBase > 0.3 && q(27).v > 0.4 && q(28).v > 0.4 ? 1 - legNow / legBase : 0;
+  return [r2(wl[0]), r2(wl[1]), r2(wr[0]), r2(wr[1]), r2(kuL), r2(kuR), r2(auL), r2(auR), r2(sepRatio), r2(lean), r2(hdx), r2(drop), r2(Q.mv), r2(legs), r2(arms), r2((q(13).X - sh.X) / T), r2((q(14).X - sh.X) / T), r2(B && B.shW ? body.shW / B.shW : 1), r2(extL), r2(extR), r2(fwdL), r2(fwdR),
+          r2((q(13).Y - sh.Y) / T), r2((q(14).Y - sh.Y) / T), r2(angL), r2(angR), r2(body.shW / 2 / T), r2(squatK)];
 }
 
 // Run the finger model and give each hand to the nearest pose wrist
@@ -597,24 +616,32 @@ function detectGestures(body, sm, now){
   if (!Q.base || Q.calib) return;
   const B = Q.base;
 
-  // Lane: where your hips are vs. your calibrated centre
-  const x = body.hip.v > 0.4 ? body.hip.X : body.sh.X;
-  const dx = (x - B.hipX) / B.shW;
-  if (g.lane === 0) { if (dx > CFG.laneOn) g.lane = 1; else if (dx < -CFG.laneOn) g.lane = -1; }
-  else if (g.lane === 1)  { if (dx < CFG.laneOff) g.lane = dx < -CFG.laneOn ? -1 : 0; }
-  else if (g.lane === -1) { if (dx > -CFG.laneOff) g.lane = dx > CFG.laneOn ? 1 : 0; }
+  // Lane: where your hips are vs. your calibrated centre — read through the fast filter, with a little look-ahead
+  const F = Q.fast || { hx:body.hip.X, sx:body.sh.X, sy:body.sh.Y, hy:body.hip.Y, vx:0, vy:body.shVy, hipV:body.hip.v };
+  const hipOk = F.hipV > 0.4, x = hipOk ? F.hx : F.sx;
+  // Slight prediction: extrapolate the hips a few ms along their sideways speed. The lead fades in smoothly
+  // from ~0.4 shoulder-widths/s (so jitter gets none) to full strength at a deliberate step, with no jump at the switch-on point.
+  const dx = (x - B.hipX) / B.shW, vsw = F.vx / B.shW, sp = Math.abs(vsw);
+  const ramp = clamp((sp - 0.4) / 0.8, 0, 1), fade = ramp * ramp * (3 - 2 * ramp);   // smoothstep
+  const dxp = dx + clamp(vsw * CFG.laneLead, -0.25, 0.25) * fade;
+  if (g.lane === 0) { if (dxp > CFG.laneOn) g.lane = 1; else if (dxp < -CFG.laneOn) g.lane = -1; }
+  else if (g.lane === 1)  { if (dxp < CFG.laneOff) g.lane = dxp < -CFG.laneOn ? -1 : 0; }
+  else if (g.lane === -1) { if (dxp > -CFG.laneOff) g.lane = dxp > CFG.laneOn ? 1 : 0; }
 
-  // Jump / duck: vertical movement relative to torso length. A fast upward push triggers the jump early.
-  const shUp = (B.shY - body.sh.Y) / B.torso;
-  const hipUp = body.hip.v > 0.4 ? (B.hipY - body.hip.Y) / B.torso : shUp;
-  const upVel = -body.shVy / B.torso;
-  const wasJump = g.jump;
-  if (!g.jump && ((shUp > CFG.jumpOn && hipUp > CFG.jumpOn * 0.6) ||
-                  (upVel > CFG.jumpVel && shUp > CFG.jumpOn * 0.45 && hipUp > CFG.jumpOn * 0.3))) { g.jump = true; Q.jumpAt = now; }
+  // Jump / duck: vertical movement relative to torso length. A fast push up (or down) triggers early.
+  const shUp = (B.shY - F.sy) / B.torso;
+  const hipUp = hipOk ? (B.hipY - F.hy) / B.torso : shUp;
+  const upVel = -F.vy / B.torso;
+  const wasJump = g.jump, wasDuck = g.duck;
+  const fromDuck = now - Q.duckEnd < 260;      // standing back up out of a squat is not a jump
+  if (!g.jump && !g.duck && !fromDuck && ((shUp > CFG.jumpOn && hipUp > CFG.jumpOn * 0.6) ||
+                  (upVel > CFG.jumpVel && shUp > CFG.jumpOn * 0.35 && hipUp > CFG.jumpOn * 0.25))) { g.jump = true; Q.jumpAt = now; }
   else if (g.jump && shUp < CFG.jumpOff && now - Q.jumpAt > 120) g.jump = false;
   if (wasJump && !g.jump) Q.jumpEnd = now;
-  if (!g.duck && -shUp > CFG.duckOn && now - Q.jumpEnd > 250) g.duck = true;
+  const landing = now - Q.jumpEnd < 250;
+  if (!g.duck && !g.jump && !landing && (-shUp > CFG.duckOn || (-upVel > CFG.duckVel && -shUp > CFG.duckOn * 0.55))) g.duck = true;
   else if (g.duck && -shUp < CFG.duckOff) g.duck = false;
+  if (wasDuck && !g.duck) Q.duckEnd = now;
 
   // Drift correction: while you stand still in the middle, slowly re-centre on you
   if (g.lane === 0 && !g.jump && !g.duck && Math.abs(dx) < CFG.laneOff * 0.8 && Math.abs(shUp) < CFG.jumpOff) {
