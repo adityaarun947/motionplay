@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MotionPlay TV</title>
+<style>
+  :root { --ink:#f3f5ff; --mut:#a7b0d8; --acc:#5b8cff; --ok:#3ee08f; --warn:#ffc24a; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; overflow:hidden; background:#0b0e1f; color:var(--ink); font-family:system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  canvas { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+  #chip { position:fixed; top:16px; right:20px; padding:8px 16px; border-radius:999px; background:rgba(10,14,35,0.7); font-size:clamp(14px,1.4vw,22px); z-index:3; }
+  #chip.ok { color:var(--ok); } #chip.warn { color:var(--warn); } #chip.hidden { display:none; }
+  #lobby { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(8,10,25,0.86); z-index:2; }
+  #lobby .card { display:flex; gap:48px; align-items:center; background:#151a38; padding:40px 48px; border-radius:28px; max-width:92vw; flex-wrap:wrap; justify-content:center; }
+  #lobby h1 { margin:0 0 6px; font-size:clamp(28px,3.2vw,52px); letter-spacing:-0.02em; }
+  #lobby p { margin:8px 0; color:var(--mut); font-size:clamp(16px,1.5vw,24px); max-width:34em; }
+  #code { font-size:clamp(64px,9vw,150px); font-weight:800; letter-spacing:0.12em; color:#fff; line-height:1; margin:14px 0; }
+  #url { color:var(--ink); word-break:break-all; font-size:clamp(14px,1.2vw,20px); }
+  #qr { background:#fff; padding:14px; border-radius:16px; min-width:150px; min-height:150px; display:flex; align-items:center; justify-content:center; color:#333; }
+  .keys { font-size:clamp(13px,1.1vw,18px) !important; }
+  .btn { display:inline-block; margin-top:14px; margin-right:10px; padding:12px 20px; border-radius:12px; background:#2a3270; color:#fff; border:0; font-size:clamp(15px,1.3vw,22px); cursor:pointer; }
+  #toast { position:fixed; left:50%; top:22px; transform:translateX(-50%); padding:12px 24px; border-radius:14px; background:rgba(20,26,60,0.92); font-size:clamp(16px,1.6vw,28px); z-index:4; opacity:0; transition:opacity .3s; pointer-events:none; }
+  #toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="chip">Starting…</div>
+<div id="toast"></div>
+
+<div id="lobby">
+  <div class="card">
+    <div>
+      <h1>MotionPlay</h1>
+      <p>On your tablet, scan the code or open this link, then enter the number below:</p>
+      <p id="url">…</p>
+      <div id="code">····</div>
+      <p id="lobbyStatus">Waiting for the tablet…</p>
+      <button class="btn" id="kbBtn">Play with keyboard / mouse</button>
+      <button class="btn" id="fsBtn">Full screen</button>
+      <p class="keys">Keys: ← → lanes · ↑ jump · ↓ duck · Z dash (penguin) · mouse = blade / aim · G grenade · 1–9, 0 pick game · T tightrope · P pizza toss · W whack-a-mole · C customize runner · N music on/off · M menu · F full screen</p>
+    </div>
+    <div id="qr">QR</div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+"use strict";
+/* =====================================================================
+   MotionPlay TV — receives motion from the tablet and runs the games.
+   ===================================================================== */
+const PEER_PREFIX = 'motionplay-v1-';
+const TAU = Math.PI * 2;
+const SLICE_SPEED = 0.55;          // hand speed (screen-heights per second) that counts as a slice
+const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha:false });
+let W = 0, H = 0, RS = 1, quality = 1, bgCache = {};
+
+// TV browsers are weak: cap the internal resolution, and lower it further if the frame rate drops
+function resize(){
+  const cssW = window.innerWidth, cssH = window.innerHeight, oldW = W, oldH = H;
+  RS = Math.min(1, 1600 / cssW) * quality;
+  W = cv.width = Math.max(320, Math.round(cssW * RS));
+  H = cv.height = Math.max(180, Math.round(cssH * RS));
+  bgCache = {};
+  if (oldW && typeof scene !== 'undefined' && scene) {   // keep things in place when the resolution changes mid-game
+    const fx = W / oldW, fy = H / oldH, sc = (o, r) => { o.x *= fx; o.y *= fy; if (o.px !== undefined) { o.px *= fx; o.py *= fy; } if (o.vx !== undefined) { o.vx *= fx; o.vy *= fy; } if (r && o.r) o.r *= fy; };
+    for (const hd of [...I.hands, I.mouse]) { hd.x *= fx; hd.y *= fy; hd.px *= fx; hd.py *= fy; hd.trail.length = 0; }
+    if (scene.rescale) scene.rescale(sc);
+  }
+}
+window.addEventListener('resize', resize); resize();
+
+function cachedLayer(key, draw){
+  let c = bgCache[key];
+  if (!c) { c = document.createElement('canvas'); c.width = W; c.height = H; draw(c.getContext('2d')); bgCache[key] = c; }
+  return c;
+}
+
+const rand = (a, b) => a + Math.random() * (b - a);
+// small seeded random generator: lets two players in a 2-player game face exactly the same course
+function mulberry32(a){ return function(){ a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const store = { get(k, d){ try { const v = localStorage.getItem(k); return v === null ? d : v; } catch { return d; } },
+                set(k, v){ try { localStorage.setItem(k, v); } catch {} } };
+
+function toast(text, ms = 2200){
+  const el = document.getElementById('toast'); el.textContent = text; el.classList.add('show');
+  clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), ms);
+}
+
+/* ---------------------------------------------------------------------
+   SOUND — tiny synthesized effects (no files needed)
+   --------------------------------------------------------------------- */
+const AC = window.AudioContext || window.webkitAudioContext;
+let actx = null, noiseBuf = null;
+function unlockAudio(){
+  try {
+    if (!actx && AC) actx = new AC();
+    if (actx && actx.state === 'suspended') actx.resume();
+    if (actx && !noiseBuf) {
+      noiseBuf = actx.createBuffer(1, actx.sampleRate * 2, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+  } catch {}
+}
+const audioOk = () => actx && actx.state === 'running';
+function tone(freq, dur, type = 'sine', vol = 0.15, slideTo = 0){
+  if (!audioOk()) return;
+  const t = actx.currentTime, o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+function noise(dur, vol = 0.2, filterType = 'highpass', freq = 1500){
+  if (!audioOk() || !noiseBuf) return;
+  const t = actx.currentTime, s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
+  s.buffer = noiseBuf; f.type = filterType; f.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f).connect(g).connect(actx.destination); s.start(t, Math.random() * 0.5, dur + 0.05);
+}
+const SFX = {
+  slice(n = 1){ noise(0.12, 0.25, 'highpass', 2500); tone(700 + Math.min(n, 8) * 110, 0.12, 'triangle', 0.08, 300); },
+  bomb(){ noise(0.7, 0.5, 'lowpass', 400); tone(90, 0.5, 'sawtooth', 0.15, 40); },
+  miss(){ tone(220, 0.2, 'square', 0.06, 140); },
+  coin(){ tone(1250, 0.07, 'square', 0.05); setTimeout(() => tone(1700, 0.1, 'square', 0.05), 60); },
+  jump(){ tone(300, 0.18, 'triangle', 0.1, 700); },
+  whoosh(){ noise(0.14, 0.12, 'bandpass', 900); },
+  hit(){ noise(0.25, 0.35, 'lowpass', 600); tone(110, 0.3, 'square', 0.12, 60); },
+  select(){ tone(660, 0.08, 'triangle', 0.12); setTimeout(() => tone(990, 0.12, 'triangle', 0.12), 80); },
+  combo(){ [660, 880, 1100].forEach((f, i) => setTimeout(() => tone(f, 0.1, 'triangle', 0.1), i * 70)); },
+  freeze(){ tone(1600, 0.5, 'sine', 0.08, 500); noise(0.4, 0.1, 'highpass', 4000); },
+  gold(){ [880, 1175, 1480, 1760].forEach((f, i) => setTimeout(() => tone(f, 0.1, 'triangle', 0.08), i * 50)); },
+  beep(){ tone(660, 0.09, 'square', 0.06); },
+  go(){ tone(990, 0.25, 'square', 0.07); },
+  shot(k){ noise(0.07, 0.16, 'bandpass', k ? 2000 : 1500); tone(k ? 560 : 460, 0.06, 'square', 0.04, 140); },
+  zhit(){ tone(170, 0.06, 'sine', 0.1, 90); },
+  zdie(){ noise(0.3, 0.22, 'lowpass', 500); tone(200, 0.4, 'sawtooth', 0.06, 55); },
+  groan(){ tone(rand(85, 125), 0.8, 'sawtooth', 0.035, rand(55, 75)); },
+  hurt(){ noise(0.22, 0.3, 'lowpass', 300); tone(140, 0.25, 'square', 0.09, 70); },
+  horn(){ tone(196, 0.5, 'sawtooth', 0.06, 200); setTimeout(() => tone(294, 0.7, 'sawtooth', 0.06, 290), 220); },
+  grenade(){ noise(1.3, 0.6, 'lowpass', 260); tone(60, 0.9, 'sine', 0.3, 28); },
+  medkit(){ [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.12, 'triangle', 0.1), i * 60)); },
+  ready(){ tone(520, 0.12, 'triangle', 0.08); setTimeout(() => tone(780, 0.16, 'triangle', 0.08), 90); },
+};
+function countBeep(prev, cur){ if (Math.ceil(prev) !== Math.ceil(cur) && cur > 0) SFX.beep(); }
+
+/* ---------------------------------------------------------------------
+   INPUT — tablet motion, keyboard and mouse merged in one place
+   --------------------------------------------------------------------- */
+function newHand(){ return { nx:0, ny:0, vx:0, vy:0, v:0, ts:0, seen:-1e9, arrive:0, x:0, y:0, px:0, py:0, speed:0, trail:[] }; }
+const I = {
+  connected:false, everConnected:false, present:false, lastFrame:0, warn:'',
+  lane:0, duck:false, up:false, cal:false, jumpHeld:false, jumpPressed:false, kbGrenade:false,
+  hands:[ newHand(), newHand() ],
+  sk:null, ex:null,
+  segments:[],              // blade movements this frame: {x1,y1,x2,y2,speed,hand}
+  kb:{ active:false, lane:0, duck:false, lastUse:0 },
+  mouse:{ x:0, y:0, px:0, py:0, seen:-1e9, speed:0, trail:[], lt:0 },
+};
+const HAND_COLORS = ['#29e3ff', '#ff4fd8', '#ffffff'];
+// Player 2 (two-player games): same shape as the per-player part of I. See withPlayer() in the versus section.
+const I2 = { present:false, warn:'', lane:0, duck:false, up:false, cal:false, jumpHeld:false, jumpPressed:false, hands:[ newHand(), newHand() ], sk:null, ex:null };
+
+function onTrackerFrame(m){
+  const now = performance.now();
+  I.lastFrame = now;
+  applyFrame(I, m, m.ts, now, true);
+  I.seen = m.seen | 0; I.np = m.np | 0;
+  if (m.p2) applyFrame(I2, m.p2, m.ts, now, false); else I2.present = false;
+}
+// Copy one player's data from a tracker message into their input state (P = I for player 1, I2 for player 2)
+function applyFrame(P, m, ts, now, isP1){
+  P.present = !!m.present; P.warn = m.warn || '';
+  const g = m.g || {};
+  if (g.jump && !P.jumpHeld) P.jumpPressed = true;
+  P.jumpHeld = !!g.jump; P.lane = g.lane | 0; P.duck = !!g.duck; P.up = !!g.up; P.cal = !!g.cal;
+  if (m.h) {
+    for (let k = 0; k < 2; k++) {
+      const hd = P.hands[k], nx = m.h[k*3], ny = m.h[k*3+1], v = m.h[k*3+2];
+      hd.v = v;
+      if (v < 0.2) continue;
+      const dt = (ts - hd.ts) / 1000;          // tablet timestamps: immune to Wi-Fi jitter
+      if (now - hd.seen < 300 && dt > 0 && dt < 0.3) {
+        const d = Math.max(0.012, dt);
+        hd.vx += ((nx - hd.nx) / d - hd.vx) * 0.65;
+        hd.vy += ((ny - hd.ny) / d - hd.vy) * 0.65;
+        const speed = Math.hypot((nx - hd.nx) * W, (ny - hd.ny) * H) / d / H;
+        if (isP1) I.segments.push({ x1:hd.nx * W, y1:hd.ny * H, x2:nx * W, y2:ny * H, speed, hand:k });
+      } else {
+        hd.vx = hd.vy = 0; hd.x = hd.px = nx * W; hd.y = hd.py = ny * H; hd.trail.length = 0;
+      }
+      hd.nx = nx; hd.ny = ny; hd.ts = ts; hd.seen = now; hd.arrive = now;
+    }
+  }
+  P.sk = m.sk || null;
+  // median of the last 3 frames: removes one-frame spikes (the usual cause of phantom jumps/punches) without adding lag to real moves
+  if (m.ex) { const hx = P.exH || (P.exH = []); hx.push(m.ex); if (hx.length > 3) hx.shift(); P.ex = hx.length < 3 ? m.ex : m.ex.map((v, i) => { const a = hx[0][i], b = hx[1][i], c = hx[2][i]; return typeof v !== 'number' ? v : Math.max(Math.min(a, b), Math.min(Math.max(a, b), c)); }); } else { P.exH = null; P.ex = null; }
+}
+
+function motionLive(){ return I.connected && performance.now() - I.lastFrame < 600; }
+function handLive(hd, now){ return motionLive() && I.present && hd.v >= 0.2 && now - hd.seen < 300; }
+
+// Every screen frame: move the visible cursors toward the tracked hand, predicting slightly ahead to hide Wi-Fi delay
+function updateHands(now, dt){
+  const follow = 1 - Math.exp(-dt * 40);
+  I.hands.forEach((hd, k) => {
+    if (!handLive(hd, now)) { hd.speed = 0; return; }
+    const lead = Math.min(0.07, (now - hd.arrive) / 1000 + 0.02);
+    const tx = (hd.nx + hd.vx * lead) * W, ty = (hd.ny + hd.vy * lead) * H;
+    hd.px = hd.x; hd.py = hd.y;
+    hd.x += (tx - hd.x) * follow; hd.y += (ty - hd.y) * follow;
+    hd.speed = Math.hypot(hd.vx * W, hd.vy * H) / H;
+    hd.trail.push({ x:hd.x, y:hd.y, t:now, fast: hd.speed > SLICE_SPEED });
+    // what you SEE is what you slice: the drawn cursor's path also counts as a blade stroke
+    I.segments.push({ x1:hd.px, y1:hd.py, x2:hd.x, y2:hd.y, speed:hd.speed, hand:k });
+  });
+  const m = I.mouse;
+  m.speed *= Math.exp(-dt * 8);
+  if (now - m.seen < 3000) m.trail.push({ x:m.x, y:m.y, t:now, fast: m.speed > 0.8 });
+}
+
+// A swept stroke can arrive in two shapes: the tracked/predicted form
+// {x1,y1,x2,y2,speed,hand} (what updateHands/pointermove push) or an array of
+// {x,y} points. Normalise both to points so no game reads seg[0] off an object.
+function segPts(seg){
+  if (!seg) return [];
+  if (Array.isArray(seg)) return seg;
+  if (typeof seg.x1 === 'number') return [{ x:seg.x1, y:seg.y1 }, { x:seg.x2, y:seg.y2 }];
+  return [];
+}
+function cursors(){
+  const out = [], now = performance.now();
+  I.hands.forEach((hd, k) => { if (handLive(hd, now)) out.push({ x:hd.x, y:hd.y, vx:(hd.vx || 0) * W, vy:(hd.vy || 0) * H, k, hd }); });
+  // mouse velocity stays 0 so a resting cursor can never trigger a swipe/throwing action
+  if (now - I.mouse.seen < 3000) out.push({ x:I.mouse.x, y:I.mouse.y, vx:0, vy:0, k:2, hd:I.mouse });
+  return out;
+}
+function laneInput(){ return (I.kb.active || !motionLive()) ? I.kb.lane : I.lane; }
+function duckInput(){ return I.kb.duck || (motionLive() && I.duck); }
+function takeJump(){ const j = I.jumpPressed; I.jumpPressed = false; return j; }
+
+// Keyboard
+window.addEventListener('keydown', e => {
+  unlockAudio();
+  const k = e.key;
+  I.kb.lastUse = performance.now();
+  if (k === 'ArrowLeft')  { I.kb.active = true; I.kb.lane = Math.max(-1, I.kb.lane - 1); }
+  if (k === 'ArrowRight') { I.kb.active = true; I.kb.lane = Math.min(1, I.kb.lane + 1); }
+  if (k === 'ArrowUp' || k === ' ') { I.kb.active = true; I.jumpPressed = true; }
+  if (k === 'ArrowDown') { I.kb.active = true; I.kb.duck = true; }
+  if (k === 'g' || k === 'G') { I.kb.active = true; I.kbGrenade = true; }
+  if (k === 'f' || k === 'F') toggleFullscreen();
+  if (k === 'k' || k === 'K') hideLobby();
+  if (k === 'p' || k === 'P') togglePause();
+  if (k === 'd' || k === 'D') perf.show = !perf.show;
+  if (k === 'm' || k === 'M' || k === 'Escape' || k === 'Backspace') { paused = null; go('menu'); }
+  if (k === '1') { hideLobby(); go('fruit'); }
+  if (k === '2') { hideLobby(); launch('runner'); }
+  if (k === '3') { hideLobby(); launch('zombie'); }
+  if (k === '4') { hideLobby(); go('fithub'); }
+  if (k === '5') { hideLobby(); launch('shape'); }
+  if (k === '6') { hideLobby(); launch('penguin'); }
+  if (k === '7') { hideLobby(); go('balloon'); }
+  if (k === '8') { hideLobby(); go('simon'); }
+  if (k === '9') { hideLobby(); go('boxing'); }
+  if (k === '0') { hideLobby(); go('stomp'); }
+  if ((k === 't' || k === 'T') && (scene === scenes.menu || scene === scenes.over)) { hideLobby(); go('rope'); }
+  if ((k === 'p' || k === 'P') && (scene === scenes.menu || scene === scenes.over)) { hideLobby(); go('pizza'); }
+  if ((k === 'w' || k === 'W') && (scene === scenes.menu || scene === scenes.over)) { hideLobby(); go('mole'); }
+  if ((k === 'b' || k === 'B') && (scene === scenes.menu || scene === scenes.over)) { hideLobby(); go('basket'); }
+  if (k === 'n' || k === 'N') { if (!(scene.keys && scene === scenes.fit)) Music.toggle(); }
+  if (k === 'c' || k === 'C') { if (scene === scenes.menu || scene === scenes.over) go('locker'); }
+  if (scene.keys) scene.keys(k);
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' '].includes(k)) e.preventDefault();
+});
+window.addEventListener('keyup', e => { if (e.key === 'ArrowDown') I.kb.duck = false; });
+// When you start moving with your body again, motion takes over from the keyboard
+setInterval(() => { if (I.kb.active && motionLive() && I.present && performance.now() - I.kb.lastUse > 4000) { I.kb.active = false; I.kb.lane = 0; } }, 500);
+
+// Mouse = a third "hand" (handy for testing on a laptop)
+cv.addEventListener('pointermove', e => {
+  const now = performance.now(), m = I.mouse, x = e.clientX * RS, y = e.clientY * RS;
+  if (now - m.seen < 120) {
+    const dt = Math.max(0.008, (now - m.lt) / 1000), sp = Math.hypot(x - m.x, y - m.y) / dt / H;
+    m.speed = Math.max(m.speed * 0.5, sp);
+    I.segments.push({ x1:m.x, y1:m.y, x2:x, y2:y, speed:sp, hand:2 });
+  }
+  m.x = x; m.y = y; m.seen = now; m.lt = now;
+});
+cv.addEventListener('pointerdown', e => {
+  unlockAudio();
+  const x = e.clientX * RS, y = e.clientY * RS;
+  if (scene.buttons) for (const b of scene.buttons) if (inRect(x, y, b.rect())) { SFX.select(); b.action(); return; }
+});
+
+/* ---------------------------------------------------------------------
+   CONNECTION — the TV is a WebRTC peer with a short, fixed code
+   --------------------------------------------------------------------- */
+let peer = null, tracker = null, idTries = 0;
+let code = store.get('mp-tv-code', '') || String(Math.floor(1000 + Math.random() * 9000));
+store.set('mp-tv-code', code);
+
+function trackerUrl(){ return new URL('tracker.html?code=' + code, location.href).href; }
+function showCode(){
+  document.getElementById('code').textContent = code;
+  const url = trackerUrl();
+  document.getElementById('url').textContent = url;
+  const q = document.getElementById('qr'); q.innerHTML = '';
+  if (window.QRCode) { try { new QRCode(q, { text:url, width:220, height:220, colorDark:'#000000', colorLight:'#ffffff' }); } catch { q.textContent = 'QR unavailable'; } }
+  else q.textContent = 'QR unavailable';
+}
+function setChip(){
+  const chip = document.getElementById('chip');
+  if (!peer || !peer.open) { chip.textContent = 'Connecting to the internet…'; chip.className = 'warn'; return; }
+  if (!I.connected) { chip.textContent = '○ Waiting for tablet · code ' + code; chip.className = 'warn'; }
+  else if (!I.present && motionLive()) { chip.textContent = '● Tablet connected · can’t see you'; chip.className = 'warn'; }
+  else { chip.textContent = '● Tablet connected'; chip.className = 'ok'; }
+  if (scene && scene.game) chip.className += ' hidden';   // keep the corner clear for score/lives
+}
+setInterval(setChip, 500);
+
+function openPeer(){
+  if (typeof Peer === 'undefined') { document.getElementById('lobbyStatus').textContent = 'Could not load the connection library — check the internet connection and reload.'; return; }
+  peer = new Peer(PEER_PREFIX + code, { debug:1 });
+  peer.on('open', () => { idTries = 0; showCode(); document.getElementById('lobbyStatus').textContent = 'Waiting for the tablet…'; });
+  peer.on('connection', conn => {
+    conn.on('open', () => {
+      if (tracker && tracker !== conn) { try { tracker.close(); } catch {} }
+      tracker = conn; I.connected = true; I.everConnected = true;
+      hideLobby(); toast('Tablet connected! Hold a hand over a game to start.');
+      sendTracker({ t:'scene', text: scene.hint || '' }); sendTracker({ t:'mode', players: scene.players || 1 });
+    });
+    conn.on('data', m => {
+      if (!m || typeof m !== 'object') return;
+      if (m.t === 'f') onTrackerFrame(m);
+      else if (m.t === 'ping') { try { conn.send({ t:'pong', ts:m.ts }); } catch {} }
+      else if (m.t === 'cmd' && m.music === 'toggle') Music.toggle();
+      else if (m.t === 'cmd' && m.go) { paused = null; launch(m.go); }
+      else if (m.t === 'calibrated') toast('Calibrated ✓', 1200);
+    });
+    conn.on('close', () => { if (tracker === conn) { tracker = null; I.connected = false; I2.present = false; toast('Tablet disconnected'); } });
+  });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch {} });
+  peer.on('error', err => {
+    console.warn('peer error', err.type, err);
+    if (err.type === 'unavailable-id') {
+      peer.destroy(); idTries++;
+      if (idTries > 3) { code = String(Math.floor(1000 + Math.random() * 9000)); store.set('mp-tv-code', code); idTries = 0; }
+      setTimeout(openPeer, 2500);
+    } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) {
+      document.getElementById('lobbyStatus').textContent = 'Connection problem — retrying…';
+      setTimeout(() => { if (peer.destroyed || !peer.open) { try { peer.destroy(); } catch {} openPeer(); } }, 3000);
+    }
+  });
+}
+setInterval(() => sendTracker({ t:'mode', players: (scene && scene.players) || 1 }), 2000);   // keeps the tablet in the right 1 / 2-player mode even if a message is lost
+function sendTracker(m){ if (tracker && tracker.open) { try { tracker.send(m); } catch {} } }
+
+function hideLobby(){ document.getElementById('lobby').style.display = 'none'; }
+function toggleFullscreen(){ try { if (!document.fullscreenElement) document.documentElement.requestFullscreen(); else document.exitFullscreen(); } catch {} }
+document.getElementById('kbBtn').onclick = () => { unlockAudio(); hideLobby(); };
+document.getElementById('fsBtn').onclick = () => { unlockAudio(); toggleFullscreen(); };
+
+/* ---------------------------------------------------------------------
+   SHARED DRAWING
+   --------------------------------------------------------------------- */
+const inRect = (x, y, r) => x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+function roundRect(x, y, w, h, r, g = ctx){ g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function text(t, x, y, size, color = '#fff', align = 'center', weight = 800){
+  ctx.font = `${weight} ${Math.round(size)}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineWidth = Math.max(3, size / 9); ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineJoin = 'round'; ctx.strokeText(t, x, y);
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+
+// particles & floating text shared by all games
+function burst(arr, x, y, n, colors, spd, size, life, grav = 1){
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), s = rand(0.25, 1) * spd, l = rand(0.6, 1) * life;
+    arr.push({ x, y, vx:Math.cos(a) * s, vy:Math.sin(a) * s, r:rand(0.5, 1) * size, c:colors[i % colors.length], life:l, max:l, g:grav });
+  }
+}
+function stepParts(arr, dt){
+  for (const p of arr) { p.vy += H * 1.2 * p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  return arr.filter(p => p.life > 0);
+}
+function drawParts(arr, additive = false){
+  if (additive) ctx.globalCompositeOperation = 'lighter';
+  for (const p of arr) { ctx.globalAlpha = clamp(p.life / p.max * 1.6, 0, 1); ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, TAU); ctx.fill(); }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function pop(arr, x, y, t, color = '#fff', size = 0.045, dur = 1){ arr.push({ x, y, text:t, color, size, dur, t:0 }); }
+function stepPops(arr, dt){ for (const p of arr) p.t += dt; return arr.filter(p => p.t < p.dur); }
+function drawPops(arr){
+  for (const p of arr) {
+    const k = p.t / p.dur, sc = k < 0.12 ? 0.6 + k / 0.12 * 0.5 : 1.1 - Math.min(0.1, (k - 0.12));
+    ctx.globalAlpha = clamp((1 - k) * 2, 0, 1); text(p.text, p.x, p.y - k * H * 0.07, H * p.size * sc, p.color);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// A button you "press" by holding a hand over it
+function HoverButton(label, sub, rectFn, action, color, extra = {}){
+  // Legacy shape used by Fruit Basket / Ninja Dodge / Gravity Flip:
+  //   new HoverButton(centerX, y, w, h, label, action)
+  // Keep it working so those games don't crash on b.rect().
+  if (typeof label === 'number' && typeof sub === 'number' && typeof rectFn === 'number' && typeof action === 'number'){
+    const cx = label, y = sub, w = rectFn, h = action, text = color, fn = extra;
+    return { label:text, sub:'', rect:() => [cx - w / 2, y, w, h], action:fn, color:'#5b8cff', p:0, focus:false, over:null };
+  }
+  return Object.assign({ label, sub, rect:rectFn, action, color, p:0, focus:false, over:null }, extra);
+}
+function updateButtons(btns, dt, sceneTime){
+  if (!btns) return;
+  const cs = cursors();
+  for (const b of btns) {
+    const c = sceneTime > 0.8 ? cs.find(c => inRect(c.x, c.y, b.rect())) : null;
+    b.over = c || null;
+    b.p = c ? b.p + dt / (b.dwell || 1.0) : Math.max(0, b.p - dt * 2.5);
+    b.hover = lerp(b.hover || 0, c || b.focus ? 1 : 0, 1 - Math.exp(-dt * 12));
+    if (b.p >= 1) { b.p = 0; SFX.select(); b.action(); return; }
+  }
+}
+function drawButtons(btns){
+  if (!btns) return;
+  for (const b of btns) {
+    let [x, y, w, h] = b.rect();
+    const grow = (b.hover || 0) * Math.min(w, h) * 0.04;
+    x -= grow; y -= grow; w += grow * 2; h += grow * 2;
+    const cr = Math.min(28, h * 0.4); roundRect(x, y, w, h, cr); ctx.fillStyle = 'rgba(18,22,52,0.85)'; ctx.fill();
+    ctx.lineWidth = b.focus ? 6 : 3 + (b.hover || 0) * 3; ctx.strokeStyle = b.focus ? '#fff' : b.color; ctx.stroke();
+    if (b.p > 0) { ctx.save(); roundRect(x, y, w, h, cr); ctx.clip(); ctx.fillStyle = b.color + '55'; ctx.fillRect(x, y + h * (1 - b.p), w, h * b.p); ctx.restore(); }
+    if (b.draw) b.draw(x, y, w, h);
+    const fs = Math.min(w / 8, H * 0.055);
+    text(b.label, x + w / 2, y + h * (b.draw ? 0.72 : 0.45), fs, '#fff');
+    if (b.sub) text(b.sub, x + w / 2, y + h * (b.draw ? 0.83 : 0.72), fs * 0.48, '#c9d2ff', 'center', 600);
+    if (b.best) { const v = +store.get('mp-best-' + b.best, 0); if (v) text('Best ' + v, x + w / 2, y + h * 0.93, fs * 0.42, '#ffe14a', 'center', 700); }
+    if (b.over && b.p > 0) {   // progress ring around the hand that is pressing
+      ctx.lineWidth = H * 0.009; ctx.strokeStyle = '#fff'; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(b.over.x, b.over.y, H * 0.05, -Math.PI / 2, -Math.PI / 2 + TAU * b.p); ctx.stroke();
+    }
+  }
+}
+function drawCursors(){
+  for (const c of cursors()) {
+    const col = HAND_COLORS[c.k];
+    ctx.beginPath(); ctx.arc(c.x, c.y, H * 0.028, 0, TAU);
+    ctx.lineWidth = H * 0.007; ctx.strokeStyle = col; ctx.stroke();
+    ctx.beginPath(); ctx.arc(c.x, c.y, H * 0.009, 0, TAU); ctx.fillStyle = col; ctx.fill();
+  }
+}
+const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+// The player's body. box = [x,y,w,h] to fit into, or null for full screen (same mapping as the hand cursors)
+function drawGhost(alpha = 0.18, box = null, color = '#bfe3ff'){
+  if (!I.sk || !motionLive() || !I.present) return;
+  const sk = I.sk;
+  const P = i => box ? [box[0] + sk[i*3] * box[2], box[1] + sk[i*3+1] * box[3]] : [sk[i*3] * W, sk[i*3+1] * H];
+  ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+  ctx.strokeStyle = color; ctx.lineWidth = box ? Math.max(3, box[3] * 0.03) : H * 0.03;
+  ctx.beginPath();
+  for (const [a, b] of BONES) { if (sk[a*3+2] < 0.4 || sk[b*3+2] < 0.4) continue; const [x1, y1] = P(a), [x2, y2] = P(b); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); }
+  ctx.stroke();
+  if (sk[2] > 0.4) { const [hx, hy] = P(0); ctx.beginPath(); ctx.arc(hx, hy, box ? box[3] * 0.06 : H * 0.045, 0, TAU); ctx.fillStyle = color; ctx.fill(); }
+  ctx.restore();
+}
+// Glowing blade trail that follows each hand (brighter when moving fast enough to slice)
+function drawBlade(trail, color, now, life = 0.24){
+  while (trail.length && now - trail[0].t > life * 1000) trail.shift();
+  if (trail.length > 40) trail.splice(0, trail.length - 40);
+  const n = trail.length; if (n < 2) return;
+  ctx.save(); ctx.lineCap = 'round'; ctx.globalCompositeOperation = 'lighter';
+  for (let i = 1; i < n; i++) {
+    const a = trail[i - 1], b = trail[i], f = 1 - (now - b.t) / (life * 1000);
+    if (f <= 0) continue;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+    ctx.strokeStyle = color; ctx.globalAlpha = (b.fast ? 0.5 : 0.22) * f; ctx.lineWidth = H * (b.fast ? 0.045 : 0.026) * f; ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.globalAlpha = (b.fast ? 0.95 : 0.45) * f; ctx.lineWidth = H * (b.fast ? 0.013 : 0.007) * f; ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawMotionBadge(){
+  if (!motionLive()) return;
+  if (!I.present) { text(I.warn || 'Step into the tablet’s view', W / 2, H * 0.94, H * 0.035, '#ffc24a'); return; }
+  if (I.warn) text(I.warn, W / 2, H * 0.94, H * 0.03, '#ffc24a', 'center', 700);
+}
+
+/* ---------------------------------------------------------------------
+   SCENES, PAUSE & PERFORMANCE
+   --------------------------------------------------------------------- */
+let scene = null, sceneT = 0, paused = null, awayFor = 0;
+const scenes = {};
+function go(name, data){
+  const s = scenes[name]; if (!s) return;
+  if (scene && scene.exit) scene.exit();
+  scene = s; sceneT = 0; paused = null; awayFor = 0;
+  if (name !== 'locker' && name !== 'shop') CHAR = CHAR1;   // only the locker / shop edit player 2's runner
+  I.segments.length = 0; I.jumpPressed = false;
+  Music.play((typeof s.music === 'function' ? s.music(data) : s.music) || 'menu'); Music.setLevel(1); Music.setTempo(1);
+  s.enter(data);
+  sendTracker({ t:'mode', players: s.players || 1 });
+  sendTracker({ t:'scene', text: s.hint || '' });
+}
+// Lane Runner, Zombie Siege and Shape Fit ask "1 or 2 players?" first
+const TWO_P = { runner:1, zombie:1, shape:1, penguin:1 };
+function launch(name){ if (TWO_P[name]) go('players', { game:name }); else go(name); }
+function awayNow(){
+  if (scene === scenes.versus && scene.state === 'play') return I.everConnected && !I.kb.active && (!motionLive() || !I.present || !I2.present);
+  return I.everConnected && !I.kb.active && (!motionLive() || !I.present);
+}
+function togglePause(){
+  if (!scene || !scene.game) return;
+  if (!paused) paused = { reason:'manual', resume:-1 };
+  else if (paused.resume < 0) paused.resume = 3;
+}
+// Auto-pause when you walk out of view, resume with a 3-2-1 when you're back
+function handlePause(dt){
+  if (!scene.game) { paused = null; return; }
+  const away = awayNow();
+  if (!paused) {
+    awayFor = away ? awayFor + dt : 0;
+    if (awayFor > 1.0) paused = { reason:'away', resume:-1 };
+    return;
+  }
+  if (paused.reason === 'away') { if (away) paused.resume = -1; else if (paused.resume < 0) paused.resume = 3; }
+  if (paused.resume >= 0) {
+    const before = paused.resume; paused.resume -= dt; countBeep(before, paused.resume);
+    if (paused.resume <= 0) { paused = null; awayFor = 0; SFX.go(); }
+  }
+}
+function drawPause(){
+  ctx.fillStyle = 'rgba(6,8,22,0.72)'; ctx.fillRect(0, 0, W, H);
+  drawGhost(0.5);
+  if (paused.resume >= 0) { text('Get ready', W / 2, H * 0.38, H * 0.06); text(String(Math.ceil(paused.resume)), W / 2, H * 0.52, H * 0.16, '#ffe14a'); return; }
+  text('Paused', W / 2, H * 0.4, H * 0.1);
+  text(paused.reason === 'away' ? (motionLive() ? 'Step back into the tablet’s view to carry on' : 'Waiting for the tablet…') : 'Press P to carry on',
+       W / 2, H * 0.53, H * 0.04, '#c9d2ff', 'center', 600);
+}
+const perf = { acc:0, n:0, fps:60, show:false };
+function perfTick(rawDt){
+  perf.acc += rawDt; perf.n++;
+  if (perf.acc < 2) return;
+  perf.fps = perf.n / perf.acc; perf.acc = 0; perf.n = 0;
+  if (scene && scene.game && !paused && perf.fps < 45 && quality > 0.55) { quality = Math.max(0.55, quality - 0.15); resize(); }
+}
+
+

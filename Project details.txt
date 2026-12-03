@@ -1,0 +1,87 @@
+I'll pull the project's saved docs and memory notes first so the summary reflects what's actually recorded.
+
+# MotionPlay: project summary for handoff
+
+**What it is:** A set of plain web pages that turn a Samsung Galaxy Tab A8 into a body-tracking controller. The tablet camera reads your body with MediaPipe Pose, and the TV shows the games. It's built for exercise and fun, for families, kids and seniors. There is no server code: everything runs in the browser, and the two devices talk over WebRTC (PeerJS) on the same Wi-Fi.
+
+## Files and architecture
+
+| File | Runs on | Job |
+|---|---|---|
+| `tracker.html` | Tablet (Chrome) | Camera → pose tracking → filtering, calibration, gestures → sends to TV |
+| `tv.html` | TV browser or a laptop on the TV | Pairing code, receives motion, runs all games |
+| `index.html` | Either | "Which device is this?" chooser |
+
+- `tv.html` is built from the parts in `src/` by `src/build.sh`. Edit the `src/` parts, then rebuild.
+- Pipeline: camera → One Euro filter → gestures (lane, jump, duck, hands-up, two hand cursors with coasting) → data channel every frame, timestamped → TV predicts the cursor slightly ahead to hide Wi-Fi delay.
+- Tracker recent changes: adaptive body-size scaling, joints the camera can't see hold their last position, one-frame teleports are ignored for up to 3 frames, a 0.35 s grace period covers brief dropouts, and the TV applies a 3-frame median to the 28 body numbers (`ex`).
+- Libraries load from CDNs, so both devices need internet.
+
+## The 11 games
+
+1. **Fruit Slash** (key 1): swipe glowing blades through 12 fruit types. Ice, star, heart, frenzy and giant-melon specials. Combo multipliers (×2/×3/×4). The scene changes every 45 s. Three lives.
+2. **Lane Runner** (key 2): the most-played game. Four worlds, checkpoints every 1000 m, and a coin shop. Lane changes, jumps over barriers and ducks under bars. Coins carry over between games.
+3. **Zombie Siege** (key 3): aim two blasters with hands. Wave-based, with several zombie types, bosses, grenades, medkits and a rare boost. Zombies come from the sides from wave 2. Pays coins per wave.
+4. **Shape Fit** (key 5): walls with human-shaped holes rush at you. Strike the matching pose in time. Pose list is `SHAPE_POSES`.
+5. **Fit Zone** (guided workout): Kids or Seniors mode, in Quick (4 moves), Normal (6) or Long (8). A coach demonstrates, and reps are counted from body tracking. Thresholds are in the `FITCFG` block.
+6. **Penguin Slide** (key 6): belly-slide down an icy mountain. Lean to change lane, jump, squat, and flap-dash to smash snowmen. Three worlds, plus 2-player.
+7. **Balloon Burst** (key 7): pop balloons by touching them. Golden = 50 points, spiky = lose a heart. Chains pay coins. Wind starts after about 25 s.
+8. **Simon Says Moves** (key 8): copy an ever-longer pose sequence. Classic, Kids and Seniors modes. Spoken prompts. Miss once for a free retry.
+9. **Boxing Dojo** (key 9): punch pads, block mid attacks, duck overhead swings. The sensei feints from round 3. Tuned in `BOXCFG` (easier since v13).
+10. **Beat Stomp** (key 0): rhythm game with move cards (step, jump, squat, lean, clap, stomp, sway). Three songs, a grade at the end, and a live-generated band.
+11. **Tightrope Walk** (key t): lean to balance, arms out to steady in wind, lanterns up, birds squat, knots lift knee. Classic and Gentle modes, five crossings.
+
+## Shared systems
+
+- **Coins and shop:** coins are saved on the TV and shared by both players. Items include trails, hats, gear, suits, and skin/hair/trouser colours. Prices are in the `SHOP` list in the runner code. Coins are for play only, never real money.
+- **Two runners:** Player 1 and Player 2 each have their own saved look (Locker and Shop buttons).
+- **Customize:** skin, hair, hats, clothes, gadget and trail. Key C.
+- **2-player:** Lane Runner, Zombie Siege, Shape Fit and Penguin Slide. Left person = Player 1 (blue), right = Player 2 (orange). Same course or waves for both. The longer-surviving player wins +50 coins; a draw pays +25 each.
+- **Sound and music:** each game has its own generated music. Browsers need one tap or key press before sound plays. N toggles music.
+- **Auto-pause:** when a player leaves the camera's view, the game pauses and resumes with a 3-2-1 countdown.
+- **Keyboard test mode:** open `tv.html` on a laptop and press K. Arrow keys, mouse, G for grenade, number keys for games, and R/S/Q/P/M/F inside Fit Zone.
+
+## Version history (short)
+
+- **v5:** 2-player mode, coin rewards in Zombie Siege and Shape Fit, adaptive body scaling.
+- **v6:** two runners, about 35 new shop items, single-player coin rewards.
+- **v6.1:** 2-player detection fix.
+- **v7:** Penguin Slide. **v7.1:** Balloon Burst.
+- **v8:** Simon Says Moves.
+- **v9:** Boxing Dojo. **v9.1:** smoother tracking.
+- **v10:** Zombie Siege art, sound and six moods.
+- **v11:** Penguin Slide art and sound, faster lane/jump/duck response.
+- **v12:** Lane Runner art and sound, snappier response.
+- **v13:** easier Boxing, much better pose recognition, Fit Zone and Shape Fit art and sound, Simon spoken prompts.
+- **v14:** Fruit Slash art and sound.
+- **v15:** Balloon Burst art and sound.
+- **v16:** Beat Stomp and Tightrope Walk, both with art and sound built in.
+
+## Current state and decisions
+
+- **Current mission** (from your notes): revamp each game's visuals and sound one at a time, **without changing gameplay**. Visual passes already done: Zombie Siege, Penguin Slide, Lane Runner, Fit Zone, Shape Fit, Boxing, Fruit Slash, Balloon Burst. Simon Says got partial visual updates in v13. Beat Stomp and Tightrope Walk were built with their art in place.
+- **Known caveat:** Boxing, Simon Says, Shape Fit and Fit Zone thresholds were tested only with simulated poses, not real bodies. Expect to tune them once with a real person. Tuning knobs: `FITCFG`, `SHAPE_POSES`, `BOXCFG`, `CFG` (tracker), `SLICE_SPEED`, `GUN_RATE`, `ZENVS`, `RSTEER_T`, `PSTEER_T`.
+- **Upload rule:** when a change touches the tracker, upload both `tv.html` and `tracker.html` to the GitHub `motionplay` repo (Add file → Upload files → Commit). Otherwise upload only `tv.html`. Then hard-refresh both devices.
+- **Performance:** the TV lowers its internal resolution automatically if it struggles. Keep per-frame cost at or below Penguin Slide's.
+
+---
+
+## Paste-ready prompt for the new model
+
+```
+I'm building "MotionPlay", a browser-based motion-controlled game system for exercise and fun. A Samsung Galaxy Tab A8 (tablet) runs camera body tracking with MediaPipe Pose and sends motion over WebRTC (PeerJS) to a TV page that runs the games. No server code. Files: tracker.html (tablet), tv.html (TV, built from src/ by src/build.sh), index.html (device chooser). The user hosts on a GitHub repo "motionplay" and uploads files manually.
+
+GAMES (11): Fruit Slash, Lane Runner (most played), Zombie Siege, Shape Fit, Fit Zone (Kids/Seniors guided workout), Penguin Slide, Balloon Burst, Simon Says Moves, Boxing Dojo, Beat Stomp (rhythm), Tightrope Walk. Shared systems: coins saved on TV and spent in a Shop (cosmetics only), Customize screen, 2-player split-screen (left = P1 blue, right = P2 orange) in Lane Runner, Zombie Siege, Shape Fit and Penguin Slide, auto-pause when the player leaves camera view, procedural music, N toggles music.
+
+CURRENT MISSION: revamp each game's visuals and sound one at a time WITHOUT changing gameplay (hit boxes, speeds, spawns, scoring, coins all stay the same). Already done: Zombie Siege, Penguin Slide, Lane Runner, Fit Zone, Shape Fit, Boxing, Fruit Slash, Balloon Burst. Simon Says is only partly done. Beat Stomp and Tightrope Walk already have art.
+
+RULES:
+- Edit the src/ parts and rebuild tv.html via src/build.sh where the project uses that.
+- Tuning values live in named config blocks (CFG in tracker.html; FITCFG, SHAPE_POSES, BOXCFG, ZENVS, RSTEER_T, PSTEER_T, SLICE_SPEED, GUN_RATE in tv.html). Change those rather than hard-coding.
+- When the tracker changes, tell the user to upload BOTH tv.html and tracker.html; otherwise tv.html only. Then hard-refresh both devices.
+- Pose thresholds for Boxing, Simon, Shape Fit and Fit Zone were tested only on simulated bodies. Flag anything that needs real-person tuning.
+- Keep the user's keyboard test mode working (K on a laptop).
+- Be concise and practical. Ask for the current file contents or the game I'm working on before big edits.
+
+Today I want to: [describe the game or change you want]
+```

@@ -1,0 +1,34 @@
+/* ---------------------------------------------------------------------
+   MAIN LOOP
+   --------------------------------------------------------------------- */
+let lastT = performance.now(), frameErrs = 0;
+function frame(now){
+  // One bad frame must never kill the whole TV. If a scene throws, skip that
+  // frame, log it a few times, and keep the loop alive so the menu still works.
+  try {
+    const raw = (now - lastT) / 1000; lastT = now;
+    const dt = Math.min(0.05, raw); sceneT += dt;
+    perfTick(Math.min(0.25, raw));
+    if (!scene.ownHands) updateHands(now, dt);
+    handlePause(dt);
+    Music.vol = paused ? 0.25 : 1;
+    if (!paused) scene.update(dt);
+    I.segments.length = 0; I.jumpPressed = false; I.kbGrenade = false;
+    if (!scene.ownHands) I2.jumpPressed = false;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    scene.draw(now);
+    if (paused) drawPause();
+    else if (!scene.ownCursors && scene !== scenes.fruit) drawCursors();
+    if (!audioOk() && scene !== scenes.fit) text('🔊 Press OK / click anywhere on the TV to turn the sound on', W / 2, H * 0.975, H * 0.024, '#ffe9a0', 'center', 600);
+    if (perf.show) text(`${Math.round(perf.fps)} fps · ${W}×${H}`, W - 10, H - 20, H * 0.025, '#9f9', 'right', 600);
+  } catch (e) {
+    if (frameErrs++ < 5) console.error('frame error (game kept running):', e);
+  }
+  requestAnimationFrame(frame);
+}
+go('menu');
+openPeer();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
